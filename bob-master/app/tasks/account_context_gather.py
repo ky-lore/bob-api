@@ -142,6 +142,12 @@ class AccountContextResult:
     # entry per ClickUp comment whose date passes the caller's tighter
     # recent-activity cutoff (see gather_atlas_context's recent_activity_hours).
     recent_clickup_activity: list[dict] = field(default_factory=list)
+    # Exact context line -> ("slack", channel_id, message_ts). Lets evidence
+    # quotes be linked back to the real Slack message AFTER the model has
+    # answered (see app/tasks/evidence_links.py) without changing the text
+    # of any context line the model sees. ClickUp lines need no entry: their
+    # "[ClickUp comment, task <id> ...]" tag already carries the task id.
+    line_refs: dict = field(default_factory=dict)
 
 
 def _add_clickup_context(clickup: ClickUpClient, card_id: str, result: AccountContextResult) -> None:
@@ -205,7 +211,10 @@ def _add_channel_messages(
         text = (m.get("text") or "").strip()
         if text:
             sender = _slack_sender_name(slack, m)
-            result.context.append(f"[Slack #{channel_label}] {sender}: {text}")
+            line = f"[Slack #{channel_label}] {sender}: {text}"
+            result.context.append(line)
+            if m.get("ts"):
+                result.line_refs[line] = ("slack", channel_id, m["ts"])
             result.slack_message_count += 1
 
 

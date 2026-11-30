@@ -45,6 +45,7 @@ class SlackClient:
         # user who posts in several accounts' channels only ever costs one
         # real users.info call, not one per message.
         self._user_name_cache: dict[str, str] = {}
+        self._workspace_url: str | None = None
 
     def send_dm(self, user_id: str, text: str) -> dict[str, Any]:
         dm = self._client.conversations_open(users=[user_id])
@@ -57,6 +58,17 @@ class SlackClient:
         return self._client.chat_postMessage(
             channel=channel_id, text=text, unfurl_links=False, unfurl_media=False,
         )
+
+    def workspace_url(self) -> str | None:
+        """Workspace base URL (e.g. https://acme.slack.com/), from auth.test,
+        cached per instance. Used to build message permalinks without a
+        chat.getPermalink call per message. None on any failure."""
+        if self._workspace_url is None:
+            try:
+                self._workspace_url = self._client.auth_test().get("url") or ""
+            except Exception:
+                self._workspace_url = ""
+        return self._workspace_url or None
 
     def get_channel_name(self, channel_id: str) -> str | None:
         try:

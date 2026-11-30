@@ -456,3 +456,12 @@ def test_gather_atlas_context_recent_activity_entries_carry_task_identity():
     assert entry["task_name"] == "Fix redirect"
     assert entry["text"] == "deployed the fix"
     assert entry["date_ms"] == _recent_ms()
+
+
+def test_gather_atlas_context_records_the_slack_message_source_for_evidence_links():
+    slack = _FakeSlack(messages=[{"text": "quick check-in from the team", "user": "U1", "ts": "1700000000.000100"}])
+
+    result = gather_atlas_context(None, "C0BEN1V1J0H", _FakeClickUpFolder([], {}, {}), slack)
+
+    line = "[Slack #C0BEN1V1J0H] Jordan: quick check-in from the team"
+    assert result.line_refs[line] == ("slack", "C0BEN1V1J0H", "1700000000.000100")

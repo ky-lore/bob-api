@@ -44,6 +44,7 @@ from app.integrations.slack import SlackClient
 from app.models import AccountHealthOverride, AtlasReportRun, ZoomCallRecord
 from app.tasks.account_context_gather import gather_atlas_context
 from app.tasks.account_name_matching import normalize
+from app.tasks.evidence_links import attach_evidence_urls, zoom_recording_url
 from app.tasks.daily_go_live_audit import _days_since_atlas_created_at
 from app.tasks.zoom_call_sync import format_transcript_for_context
 
@@ -167,7 +168,9 @@ def _report(on_progress, payload: dict[str, Any]) -> None:
         pass
 
 
-def _add_zoom_context(db: Session | None, atlas_id: str | None, cutoff: datetime, context: list[str]) -> int:
+def _add_zoom_context(
+    db: Session | None, atlas_id: str | None, cutoff: datetime, context: list[str], line_refs: dict | None = None
+) -> int:
     """Appends this week's Zoom call transcripts (see zoom_call_sync.py) to
     context in place, same [Zoom call, <topic>, <date>] tag daily_go_live_audit.py
     uses for its LLM input. Filtered by start_time >= cutoff rather than "most
@@ -189,16 +192,19 @@ def _add_zoom_context(db: Session | None, atlas_id: str | None, cutoff: datetime
     for call in calls:
         call_date = call.start_time.date().isoformat()
         formatted = format_transcript_for_context(call.transcript_text or "")
-        context.append(f"[Zoom call, {call.topic}, {call_date}] {formatted}")
+        line = f"[Zoom call, {call.topic}, {call_date}] {formatted}"
+        context.append(line)
+        if line_refs is not None:
+            line_refs[line] = ("zoom", zoom_recording_url(call.meeting_uuid))
     return len(calls)
 
 
-def _load_recent_standups(db: Session | None, cutoff: datetime) -> list[tuple[str, str]]:
+def _load_recent_standups(db: Session | None, cutoff: datetime) -> list[tuple[str, str, str | None]]:
     """One query + one transcript-cleaning pass for the whole run, not per
     account -- format_transcript_for_context on a handful of standup
     transcripts is cheap; redoing it up to 148 times (once per account in
     build_atlas_report's loop) would not be. Returns (date, cleaned_text)
-    pairs, most recent first. db=None skips silently, same soft-fail
+    triples (+ the call's meeting_uuid, for evidence links), most recent first. db=None skips silently, same soft-fail
     contract as every other source here."""
     if db is None:
         return []
@@ -209,7 +215,7 @@ def _load_recent_standups(db: Session | None, cutoff: datetime) -> list[tuple[st
         .all()
     )
     return [
-        (call.start_time.date().isoformat(), format_transcript_for_context(call.transcript_text or "", max_chars=500_000))
+        (call.start_time.date().isoformat(), format_transcript_for_context(call.transcript_text or "", max_chars=500_000), call.meeting_uuid)
         for call in calls
     ]
 
@@ -231,7 +237,9 @@ def _standup_search_key(company_name: str) -> str | None:
     return words[0]
 
 
-def _add_standup_mentions(company_name: str, standups: list[tuple[str, str]], context: list[str]) -> int:
+def _add_standup_mentions(
+    company_name: str, standups: list[tuple[str, str, str | None]], context: list[str], line_refs: dict | None = None
+) -> int:
     """Best-effort: appends up to _STANDUP_MENTION_LIMIT snippets of this
     account being discussed in the internal Daily Leads Standup (see
     _STANDUP_TOPIC's comment above). Tagged with the SAME [Zoom call, ...]
@@ -244,7 +252,7 @@ def _add_standup_mentions(company_name: str, standups: list[tuple[str, str]], co
         return 0
     key_lower = key.lower()
     added = 0
-    for call_date, cleaned in standups:
+    for call_date, cleaned, meeting_uuid in standups:
         if added >= _STANDUP_MENTION_LIMIT:
             break
         idx = cleaned.lower().find(key_lower)
@@ -253,7 +261,10 @@ def _add_standup_mentions(company_name: str, standups: list[tuple[str, str]], co
         start = max(0, idx - _STANDUP_SNIPPET_CHARS // 2)
         end = min(len(cleaned), idx + _STANDUP_SNIPPET_CHARS // 2)
         snippet = cleaned[start:end].strip()
-        context.append(f"[Zoom call, {_STANDUP_TOPIC}, {call_date}] …{snippet}…")
+        line = f"[Zoom call, {_STANDUP_TOPIC}, {call_date}] …{snippet}…"
+        context.append(line)
+        if line_refs is not None:
+            line_refs[line] = ("zoom", zoom_recording_url(meeting_uuid))
         added += 1
     return added
 
@@ -343,6 +354,7 @@ def build_atlas_report(
     zoom_cutoff = datetime.now(timezone.utc) - timedelta(days=context_window_days)
     standups = _load_recent_standups(db, zoom_cutoff)
 
+    link_sources: dict[str, tuple[list[str], dict]] = {}  # company name -> (context, line_refs), for evidence links
     records: list[dict[str, Any]] = []
     narrative_inputs: list[dict[str, Any]] = []
     total_accounts = len(atlas_accounts)
@@ -372,8 +384,9 @@ def build_atlas_report(
         # standup mentions (internal chatter ABOUT the client, not a call
         # with them) go straight into the LLM's context below but are
         # deliberately NOT counted here, to avoid that chip lying.
-        zoom_call_count = _add_zoom_context(db, atlas_id, zoom_cutoff, ctx_result.context)
-        _add_standup_mentions(name, standups, ctx_result.context)
+        zoom_call_count = _add_zoom_context(db, atlas_id, zoom_cutoff, ctx_result.context, ctx_result.line_refs)
+        _add_standup_mentions(name, standups, ctx_result.context, ctx_result.line_refs)
+        link_sources[name] = (ctx_result.context, ctx_result.line_refs)
 
         google_ads_summary: dict[str, Any] | None = None
         google_ads_error: str | None = None
@@ -452,12 +465,24 @@ def build_atlas_report(
         **synth_kwargs,
     )
     overrides = _fetch_health_overrides(db)
+    slack_base: str | None = None  # resolved lazily, only if some account has evidence
     for record in records:
         report = reports.get(record["company_name"], {})
         record["health"] = report.get("health") or "on_track"
         record["status"] = report.get("status")
         record["recent_work"] = report.get("recent_work")
         record["evidence"] = report.get("evidence") or []
+        if record["evidence"]:
+            # Links are a nicety on top of already-verified evidence -- a failure here
+            # must never cost the account its report, so it soft-fails to "no links".
+            try:
+                if slack_base is None:
+                    base = slack.workspace_url()
+                    slack_base = base if isinstance(base, str) else ""
+                ctx_lines, refs = link_sources.get(record["company_name"], ([], {}))
+                attach_evidence_urls(record["evidence"], ctx_lines, refs, slack_base or None)
+            except Exception:
+                logger.exception("pulse: evidence link resolution failed for %s", record["company_name"])
 
         # A human override wins over whatever the LLM inferred THIS run --
         # see AccountHealthOverride's docstring. llm_health is kept alongside
